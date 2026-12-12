@@ -12,7 +12,7 @@ $SMS_API_URL = $SMS_API_URL ?? '';
 $SMS_API_KEY = $SMS_API_KEY ?? '';
 $SMS_SENDER = $SMS_SENDER ?? '';
 
-const TABLES = ['Bills','Receipts','Advances','Transfers','Projects','Attendance','Leaves','OfficeExp','Payroll','WorkLog','Track','Notif','Ledger','Inventory','StockMove'];
+const TABLES = ['Bills','Receipts','Advances','Transfers','Projects','Attendance','Leaves','OfficeExp','Payroll','WorkLog','Track','Notif','Ledger','Inventory','StockMove','CBills'];
 const PRIV_KEYS = ['banks','parties','opening','minCash','phones','remind','remindLast','remindDone','finMeta'];
 
 class AppErr extends Exception {}
@@ -363,7 +363,7 @@ function saveUser($t, $u) { $u = (array) $u; $r = inviteUser($t, $u); return $r[
 function setAccess($t, $uid, $tabs) {
   $me = session_($t); needAdmin($me);
   $u = q('SELECT * FROM k_users WHERE id=?', [(string) $uid])->fetch(); if (!$u) fail('ইউজার নেই');
-  $allow = ['dash','att','add','supp','bills','proj','inv','report','office','cash','bank','workers'];
+  $allow = ['dash','att','add','supp','bills','proj','cbill','inv','report','office','cash','bank','workers'];
   $tabs = array_values(array_unique(array_filter(array_map('strval', (array) $tabs), fn($x) => in_array($x, $allow, true))));
   q('UPDATE k_users SET access=? WHERE id=?', [json_encode($tabs), (string) $uid]);
   audit($me, 'user:access', ($u['name'] ?? '') . ' → ' . (count($tabs) ? implode(',', $tabs) : 'default'));
@@ -475,7 +475,8 @@ function getData($t) {
     'bills' => $adm ? rows('Bills') : array_values(array_filter(rows('Bills'), fn($b) => ($b['worker'] ?? '') === $me['name'] || ($b['createdBy'] ?? '') === $me['name'])),
     'myAdvances' => $adm ? [] : array_values(array_map(fn($a) => ['date' => $a['date'] ?? '', 'amount' => $a['amount'] ?? 0, 'kind' => $a['kind'] ?? '', 'note' => $a['note'] ?? ''],
         array_filter(rows('Advances'), fn($a) => ($a['worker'] ?? '') === $me['name']))),
-    'pinfo' => $adm ? rows('Projects') : array_values(array_map(fn($p) => array_intersect_key($p, array_flip(['id', 'name', 'status', 'dueDate', 'deliveredDate'])), rows('Projects'))),
+    'pinfo' => $adm ? rows('Projects') : array_values(array_map(fn($p) => array_intersect_key($p, array_flip(cbCan($me) ? ['id', 'name', 'status', 'dueDate', 'deliveredDate', 'company', 'client', 'woNo', 'billStatus', 'billNo'] : ['id', 'name', 'status', 'dueDate', 'deliveredDate'])), rows('Projects'))),
+    'cbills' => cbCan($me) ? rows('CBills') : [],
     'cashins' => $adm ? rows('Receipts') : [], 'advances' => $adm ? rows('Advances') : [], 'transfers' => $adm ? rows('Transfers') : [],
     'officeExp' => $adm ? rows('OfficeExp') : [],
     'ledger' => $adm ? rows('Ledger') : [],
@@ -1010,9 +1011,81 @@ function aiJson($t, $prompt, $img = null) {
 }
 function aiText($t, $prompt) { needAdmin(session_($t)); return gemini([['text' => (string) $prompt]], false); }
 
+
+// ---------------- ক্লায়েন্ট বিল (Bill / Challan / Measurement) ----------------
+// এক প্রজেক্টে একটা বিল। সেভ হলে প্রজেক্টের বিল নম্বর, তারিখ, পরিমাণ নিজে থেকে বসে যায়।
+const CB_PREFIX = ['origin' => 'ORG', 'trend' => 'TRD', 'axis' => 'AXS', 'greentools' => 'GRT', 'ivory' => 'IVR', 'page3' => 'PG3'];
+function cbCan(array $me): bool { return $me['admin'] || in_array('cbill', (array) ($me['access'] ?? []), true); }
+function cbFt(float $inch): float { if ($inch <= 0) return 0; $f = floor($inch / 12 * 100 + 1e-9) / 100; return ceil($f * 2 - 1e-9) / 2; }
+function cbCalc(array $o, float $vat): array {
+  $lines = []; $sub = 0.0;
+  foreach ((array) ($o['lines'] ?? []) as $l) {
+    $l = (array) $l; $desc = trim(mb_substr((string) ($l['desc'] ?? ''), 0, 1000));
+    if ($desc === '') continue;
+    $li = max(0, (float) ($l['lIn'] ?? 0)); $hi = max(0, (float) ($l['hIn'] ?? 0)); $pcs = max(0, (float) ($l['pcs'] ?? 0)); $rate = max(0, (float) ($l['rate'] ?? 0));
+    $lf = cbFt($li); $hf = cbFt($hi);
+    $qty = ($li > 0 && $hi > 0) ? $lf * $hf * ($pcs > 0 ? $pcs : 1) : $pcs;
+    $amt = round($qty * $rate, 2); $sub += $amt;
+    $lines[] = ['code' => mb_substr((string) ($l['code'] ?? ''), 0, 40), 'desc' => $desc, 'unit' => mb_substr(trim((string) ($l['unit'] ?? '')), 0, 20),
+      'lIn' => $li ?: '', 'hIn' => $hi ?: '', 'pcs' => $pcs ?: '', 'lFt' => $lf ?: '', 'hFt' => $hf ?: '', 'qty' => round($qty, 4), 'rate' => $rate, 'amount' => $amt];
+  }
+  $sub = round($sub, 2); $v = round($sub * $vat, 2);
+  return ['lines' => $lines, 'subTotal' => $sub, 'vatRate' => $vat, 'vat' => $v, 'total' => round($sub + $v, 2)];
+}
+function cbSave($t, $o) {
+  $me = session_($t); if (!cbCan($me)) fail('ক্লায়েন্ট বিল বানানোর অনুমতি আপনার নেই।');
+  $o = (array) $o; $c = cfg();
+  $project = trim((string) ($o['project'] ?? ''));
+  if ($project === '' || !in_array($project, (array) ($c['projects'] ?? []), true)) fail('সঠিক প্রজেক্ট বাছুন।');
+  if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) ($o['billDate'] ?? ''))) fail('বিলের তারিখ দিন।');
+  $all = rows('CBills'); $id = (string) ($o['id'] ?? ''); $old = $id !== '' ? getRec('CBills', $id) : null;
+  if ($id !== '' && !$old) fail('বিল পাওয়া যায়নি।');
+  foreach ($all as $b) if (($b['project'] ?? '') === $project && ($b['id'] ?? '') !== $id) fail('এই প্রজেক্টের বিল আগেই বানানো আছে (' . ($b['billNo'] ?? '') . ')। একটা প্রজেক্টে একটাই বিল।');
+  $pj = null; foreach (rows('Projects') as $p) if (($p['name'] ?? '') === $project) $pj = $p;
+  $company = trim((string) (($pj['company'] ?? '') ?: ($o['company'] ?? '')));
+  if ($company === '') fail('প্রজেক্টটা কোন কোম্পানির — আগে প্রজেক্টে কোম্পানি বসান।');
+  $vat = isset($c['cbVat']) && is_numeric($c['cbVat']) ? (float) $c['cbVat'] : 0.10;
+  $calc = cbCalc($o, $vat);
+  if (!$calc['lines']) fail('অন্তত একটা আইটেম দিন।');
+  $billNo = (string) ($old['billNo'] ?? '');
+  if ($billNo === '' || ($old['company'] ?? '') !== $company) {
+    $pre = (string) (((array) ($c['cbPrefix'] ?? []))[$company] ?? '');
+    if ($pre === '') $pre = CB_PREFIX[mb_strtolower($company)] ?? strtoupper(mb_substr(preg_replace('/[^A-Za-z0-9]/', '', $company), 0, 3) ?: 'BIL');
+    $max = 0; foreach ($all as $b) if (preg_match('/^' . preg_quote($pre, '/') . '-(\d+)$/', (string) ($b['billNo'] ?? ''), $m)) $max = max($max, (int) $m[1]);
+    $billNo = $pre . '-' . str_pad((string) ($max + 1), 3, '0', STR_PAD_LEFT);
+  }
+  $s = fn($k, $n = 200) => mb_substr(trim((string) ($o[$k] ?? '')), 0, $n);
+  $rec = array_merge($calc, ['id' => $old['id'] ?? rid('CB'), 'billNo' => $billNo, 'project' => $project, 'company' => $company,
+    'client' => $s('client'), 'clientAddr' => $s('clientAddr', 300), 'clientTitle' => $s('clientTitle'), 'clientDept' => $s('clientDept'),
+    'subject' => $s('subject'), 'poNo' => $s('poNo', 80), 'billDate' => (string) $o['billDate'],
+    'challanDate' => preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) ($o['challanDate'] ?? '')) ? (string) $o['challanDate'] : (string) $o['billDate'],
+    'note' => $s('note', 500), 'createdBy' => $old['createdBy'] ?? $me['name'], 'createdAt' => $old['createdAt'] ?? now_()['ts'],
+    'updatedBy' => $me['name'], 'updatedAt' => now_()['ts']]);
+  db()->beginTransaction();
+  try {
+    putRec('CBills', $rec);
+    if (!$pj) { $pj = ['id' => rid('P'), 'name' => $project, 'company' => $company, 'status' => 'pending', 'createdAt' => now_()['ts']]; }
+    $pj = array_merge($pj, ['billStatus' => 'submitted', 'billNo' => $billNo, 'billDate' => $rec['billDate'], 'billAmount' => $rec['total'], 'cbillId' => $rec['id'], 'updatedAt' => now_()['ts']]);
+    putRec('Projects', $pj);
+    db()->commit();
+  } catch (Throwable $e) { db()->rollBack(); throw $e; }
+  audit($me, $old ? 'cbill:edit' : 'cbill:new', $billNo . ' — ' . $project . ' ৳' . $rec['total']);
+  return $rec;
+}
+function cbDelete($t, $id) {
+  $me = session_($t); needAdmin($me);
+  $b = getRec('CBills', (string) $id); if (!$b) fail('বিল পাওয়া যায়নি।');
+  delRec('CBills', (string) $id);
+  foreach (rows('Projects') as $p) if (($p['name'] ?? '') === ($b['project'] ?? '') && ($p['billNo'] ?? '') === ($b['billNo'] ?? '')) {
+    $p['billStatus'] = 'none'; $p['billNo'] = ''; $p['billDate'] = ''; $p['billAmount'] = 0; unset($p['cbillId']); putRec('Projects', $p);
+  }
+  audit($me, 'cbill:delete', ($b['billNo'] ?? '') . ' — ' . ($b['project'] ?? ''));
+  return true;
+}
+
 // ---------------- dispatcher ----------------
 $ALLOWED = ['appInfo','setup','inviteUser','resendInvite','inviteInfo','acceptInvite','forgotPassword','sendResetCode','resetWithCode','wipeData','login','logout','getData','listUsers','saveUser','removeUser','upsert','remove','saveConfig','importRows','getPhoto','saveProfile','changePassword','deleteImport','auditLog','logAudit','verifyAdmin','setAccess',
-  'checkIn','checkOut','addTrack','pendingNotes','requestLeave','decideLeave','cancelLeave','adminCheckOut','adminSetLeave','adminTickAttendance','aiJson','aiText','sendReminders','addProject','renameProject','gpsStart','gpsSync','gpsEnd','gpsLive','gpsRoute','gpsSessionsForDay','gpsGap','finSave','finData'];
+  'checkIn','checkOut','addTrack','pendingNotes','requestLeave','decideLeave','cancelLeave','adminCheckOut','adminSetLeave','adminTickAttendance','aiJson','aiText','sendReminders','addProject','renameProject','gpsStart','gpsSync','gpsEnd','gpsLive','gpsRoute','gpsSessionsForDay','gpsGap','finSave','finData','cbSave','cbDelete'];
 // cron: cPanel Cron Jobs থেকে  →  wget -q -O /dev/null "https://SITE/api.php?cron=KEY"   অথবা   php api.php cron
 if (PHP_SAPI === 'cli' && ($argv[1] ?? '') === 'cron') { try { db(); echo json_encode(reminderRun(false), JSON_UNESCAPED_UNICODE), "\n"; } catch (Throwable $e) { echo 'error: ', $e->getMessage(), "\n"; } exit; }
 if (($_SERVER['REQUEST_METHOD'] ?? '') === 'GET' && isset($_GET['cron'])) {
